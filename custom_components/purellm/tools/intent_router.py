@@ -102,6 +102,20 @@ _INTENT_PATTERNS: dict[str, list[str]] = {
         "umbrella", "need a jacket", "need a coat", "wear a jacket",
         "weather alert", "weather warning", "storm warning",
         "freeze", "freezing", "frost",
+        # Spanish (2026-11-30): weather had NO Spanish patterns, so "¿qué
+        # temperatura hace afuera?" matched only thermostat ("temperatura")
+        # and the model never saw get_weather_forecast — it returned nothing
+        # ("Sorry, the LLM failed to respond") or web-searched the wrong city.
+        # "tiempo" alone means time ("todo el tiempo") — phrase-anchored only.
+        # "afuera" also matches camera's "alguien afuera"; intents are
+        # unioned, so check_camera survives and the forecast tool is extra.
+        "clima", "pronóstico", "pronostico",
+        "qué tiempo", "que tiempo", "tiempo hace", "tiempo va a",
+        "afuera", "temperatura exterior",
+        "hace frío", "hace frio", "hace calor",
+        "lluvia", "llueve", "lloviendo", "llover", "va a llover",
+        "tormenta", "huracán", "huracan", "nublado", "soleado",
+        "nieve", "nevando", "humedad", " viento", "paraguas", "sombrilla",
     ],
     "thermostat": [
         "thermostat", " ac", "a.c.", "a/c",
