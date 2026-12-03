@@ -254,6 +254,42 @@ _ORDINALS = {
 _MB_BASE = "https://musicbrainz.org/ws/2"
 _MB_USER_AGENT = "PureLLM-HomeAssistant/7.8.0 ( https://github.com/LosCV29/purellm )"
 
+# MusicBrainz answers 503 when it is busy or rate limiting. Measured
+# 2026-12-02: 2 of 4 identical requests failed within 5 seconds, and one such
+# failure sent "first Christmas album" to the yearless MA fallback, which
+# played the 2021 album instead of the 2013 one. One refusal must not decide
+# the result, so retry briefly. The pause only happens after a failure.
+_MB_RETRY_STATUSES = (503, 429, 408)
+_MB_ATTEMPTS = 3
+_MB_RETRY_PAUSE = 0.4
+
+
+class _OrdinalUnresolved(Exception):
+    """An ordinal album request ("first", "latest") cannot be ordered.
+
+    Raised when the only candidates have no release year, so any pick by
+    position would be a guess presented as an answer.
+    """
+
+
+async def _mb_fetch_json(session: Any, url: str) -> tuple[dict | None, int]:
+    """fetch_json for MusicBrainz, retrying its transient busy/rate-limit replies."""
+    data: dict | None = None
+    status = 0
+    for attempt in range(1, _MB_ATTEMPTS + 1):
+        data, status = await fetch_json(
+            session, url,
+            headers={"User-Agent": _MB_USER_AGENT, "Accept": "application/json"},
+            cache_ttl=CACHE_TTL_LONG,
+        )
+        if data and status == 200:
+            return data, status
+        if status not in _MB_RETRY_STATUSES or attempt == _MB_ATTEMPTS:
+            break
+        _LOGGER.info("MUSICBRAINZ: status=%s, retrying (%d/%d)", status, attempt, _MB_ATTEMPTS - 1)
+        await asyncio.sleep(_MB_RETRY_PAUSE)
+    return data, status
+
 # Map our theme keys to MusicBrainz tag names for server-side + client-side filtering
 _MB_THEME_TAGS: dict[str, list[str]] = {
     "christmas": ["christmas", "xmas", "holiday", "noel"],
@@ -284,11 +320,7 @@ async def _musicbrainz_themed_albums(
     url = f"{_MB_BASE}/release-group?query={quote(query)}&fmt=json&limit=100"
 
     _LOGGER.info("MUSICBRAINZ: Searching: %s", query)
-    data, status = await fetch_json(
-        session, url,
-        headers={"User-Agent": _MB_USER_AGENT, "Accept": "application/json"},
-        cache_ttl=CACHE_TTL_LONG,
-    )
+    data, status = await _mb_fetch_json(session, url)
     if not data or status != 200:
         _LOGGER.warning("MUSICBRAINZ: Search failed (status=%s)", status)
         return []
@@ -786,11 +818,7 @@ async def _musicbrainz_resolve(
         url = f"{_MB_BASE}/{endpoint}?query={quote(mb_query)}&fmt=json&limit=5"
         _LOGGER.info("MUSICBRAINZ: Searching %s: %s", media_type, mb_query)
 
-        data, status = await fetch_json(
-            session, url,
-            headers={"User-Agent": _MB_USER_AGENT, "Accept": "application/json"},
-            cache_ttl=CACHE_TTL_LONG,
-        )
+        data, status = await _mb_fetch_json(session, url)
         if not data or status != 200:
             continue
 
@@ -1415,7 +1443,14 @@ class MusicController:
                 # happens to contain a theme word; exact search handles those.
                 if (ordinal is not None or theme) and artist and media_type == "album" \
                         and _album_title_is_generic(album):
-                    themed_result = await self._find_themed_album(artist, ordinal, theme)
+                    try:
+                        themed_result = await self._find_themed_album(artist, ordinal, theme)
+                    except _OrdinalUnresolved:
+                        which = f"{theme} " if theme else ""
+                        return {"error": (
+                            f"I couldn't confirm the release order of {artist}'s {which}albums right now, "
+                            "so I can't tell which one that is. Try again in a moment, or ask for the album by name."
+                        )}
                     if themed_result:
                         found_name = _normalize_unicode(themed_result.get("name") or themed_result.get("title"))
                         found_uri = themed_result.get("uri") or themed_result.get("media_id")
@@ -1980,6 +2015,18 @@ class MusicController:
 
         # Pick by ordinal
         if ordinal is not None:
+            # MA search results usually carry no release year. Without years
+            # the sort above is a no-op and "first"/"latest" would just be
+            # whatever MA listed first (singles included) - a guess. Refuse.
+            undated = [
+                r.get("name") for r in artist_albums
+                if not (isinstance(r.get("year"), int) and r.get("year") > 0)
+            ]
+            if undated and len(artist_albums) > 1:
+                _LOGGER.warning(
+                    "THEMED ALBUM (MA): cannot order %d albums for ordinal %d - %d have no release year",
+                    len(artist_albums), ordinal, len(undated))
+                raise _OrdinalUnresolved(artist)
             if ordinal == -1:
                 return artist_albums[-1]
             if 0 <= ordinal < len(artist_albums):
