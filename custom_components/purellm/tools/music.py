@@ -1375,11 +1375,17 @@ class MusicController:
                 room_suffix = f" in the {room}" if room else ""
                 if action == "shuffle":
                     for player in target_players:
-                        await self._hass.services.async_call(
-                            "media_player", "shuffle_set",
-                            {"entity_id": player, "shuffle": True}, blocking=True,
-                        )
+                        # Same refusal handling as _shuffle: MA 2.10 rejects a
+                        # shuffle change while the queue is in dynamic (radio)
+                        # mode, and that must never abort the play.
+                        self._pending_shuffle.discard(player)
+                        if not await self._enable_shuffle(player, "before"):
+                            await self._clear_queue(player)
+                            if not await self._enable_shuffle(player, "after clear"):
+                                self._pending_shuffle.add(player)
                         await self._play_media(player, media_uri, uri_type)
+                        if player in self._pending_shuffle:
+                            await self._enable_shuffle(player, "after")
                     _LOGGER.info("MUSIC: Direct shuffle of '%s' (uri=%s, type=%s)", label, media_uri, uri_type)
                     return {"status": "shuffling", "playlist_title": label,
                             "response_text": f"Playing {label}{room_suffix}"}
@@ -1774,12 +1780,18 @@ class MusicController:
             # Albums must start at track 1 — clear any inherited shuffle state
             # before we kick playback so the player doesn't open the album
             # mid-tracklist.
+            #
+            # MA 2.10 refuses ANY shuffle change while the queue is in dynamic
+            # (radio) mode. Unguarded, that refusal aborted the album play
+            # before _play_media ran: "play Kelly Clarkson's first Christmas
+            # album" in a room whose queue was an old radio mix answered "I
+            # couldn't complete the request" (2026-12-02, garage). Same
+            # recovery as _shuffle: clear the queue (it is replaced right
+            # after anyway) and try again; never let it stop playback.
             if media_type == "album":
-                await self._hass.services.async_call(
-                    "media_player", "shuffle_set",
-                    {"entity_id": player, "shuffle": False},
-                    blocking=True
-                )
+                if not await self._disable_shuffle(player, "before"):
+                    await self._clear_queue(player)
+                    await self._disable_shuffle(player, "after clear")
             await self._play_media(player, uri, media_type, radio=radio)
 
     async def _call_media_service(self, entity_id: str, service: str) -> None:
@@ -3291,6 +3303,28 @@ class MusicController:
             return True
         except Exception as shuffle_err:  # noqa: BLE001
             _LOGGER.info("Shuffle not applied %s play on %s: %s", when, player, shuffle_err)
+            return False
+
+    async def _disable_shuffle(self, player: str, when: str) -> bool:
+        """Turn shuffle off for a player, tolerating a refusal from Music Assistant.
+
+        Counterpart of _enable_shuffle for album plays, which must start at
+        track 1. MA 2.10 refuses the change while the queue is in dynamic
+        (radio) mode; that says nothing about whether the album can be played,
+        so it must never propagate.
+
+        Returns True if shuffle was actually turned off.
+        """
+        try:
+            await self._hass.services.async_call(
+                "media_player", "shuffle_set",
+                {"entity_id": player, "shuffle": False},
+                blocking=True
+            )
+            _LOGGER.info("Shuffle cleared %s album play on %s", when, player)
+            return True
+        except Exception as shuffle_err:  # noqa: BLE001
+            _LOGGER.info("Shuffle not cleared %s album play on %s: %s", when, player, shuffle_err)
             return False
 
     async def _shuffle(self, query: str, room: str, target_players: list[str]) -> dict:
