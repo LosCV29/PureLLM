@@ -1966,6 +1966,26 @@ class PureLLMConversationEntity(ConversationEntity):
         else:
             # Not a continuing conversation — clear any stale followup cache
             self._pending_followup = None
+            # ...and the history saved for that follow-up. It exists so the
+            # NEXT turn can answer our question; this turn was that next turn
+            # (or an unrelated one), so it has served its purpose. Left in
+            # place it was replayed into every later one-shot turn on the same
+            # conversation_id: one-shot turns never overwrite it, and each
+            # read refreshes its 5-minute expiry, so it never aged out.
+            # 2026-12-06: "It's Layla's bedtime." → "...help with the
+            # routine?" stayed attached for 9 minutes, and "Play Pretty Little
+            # Baby" from the master bedroom went to the nursery 3/5 times
+            # (replayed against the brain: 5/10 with that exchange attached,
+            # 0/8 without). start_conversation / ask_and_act flows carry
+            # extra_system_prompt and keep their history.
+            if not extra_system_prompt and self._conversation_history.pop(
+                conversation_id, None
+            ):
+                _LOGGER.info(
+                    "Follow-up history for conversation %s cleared (turn did "
+                    "not continue the conversation)",
+                    conversation_id[:8] if conversation_id else "new",
+                )
 
         # Save conversation history ONLY when:
         # - Continuing conversation (keep_listening) — shopping list loop needs context
