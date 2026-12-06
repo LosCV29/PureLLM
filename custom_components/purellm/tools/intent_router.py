@@ -385,6 +385,161 @@ def _garble_tool_offered(user_text: str | None) -> bool:
         return True  # short stubs ("play the") are exactly what the tool is for
     return words[0].strip(".,!?'\"") not in _COMMAND_OPENERS
 
+# ---------------------------------------------------------------------------
+# Music STARTS only on "play" / "shuffle" (Carlos, 2026-12-06)
+# ---------------------------------------------------------------------------
+# "Turn on the Christmas tree music" — a switch named "Christmas Tree Music",
+# exposed and correctly named — matched device + music, the model was handed
+# both tool groups, and 3/3 times it called search_music("Christmas tree") and
+# started a Christmas playlist in the kitchen. control_device was never
+# called, so the entity matcher never even ran.
+#
+# The rule he set: music starts ONLY when the user says play or shuffle.
+# control_music is one tool for both starting music and transport
+# (stop/pause/skip), so it cannot simply be withheld — "stop the music" has
+# neither word. Instead, on a turn without a start word:
+#   * search_music is not offered, and
+#   * control_music is offered in a transport-only shape: no play/shuffle
+#     action, no query/artist/album/media_uri fields.
+# Same exposure-shaping as everything else in this router — the model still
+# decides, among tools that can only do what this turn is allowed to do.
+# Nothing is vetoed after the fact.
+#
+# Whole-word match on the depunctuated text: "display", "playlist", "playing"
+# and "replay" are not start words ("replay" is restart_track, which the
+# transport shape keeps). "pon" / "reproduce" are the Spanish "play".
+_MUSIC_START_WORDS = frozenset({"play", "shuffle", "pon", "reproduce"})
+
+_MUSIC_START_ACTIONS = frozenset({"play", "shuffle"})
+_MUSIC_START_PARAMS = frozenset({"media_type", "query", "album", "artist", "media_uri"})
+
+_TRANSPORT_ONLY_DESCRIPTION = (
+    "Controls music that is ALREADY playing. {rooms}"
+    "This turn it can only pause, resume, stop, skip, restart, transfer, "
+    "report what is playing, or change the music volume — it CANNOT start "
+    "music: the user starts music only by saying 'play' or 'shuffle', and "
+    "did not. A request to turn a named device on or off is control_device, "
+    "even when the device's name contains the word 'music'. "
+    "skip_previous ← 'previous track', 'previous song', 'go back', 'skip back', 'last song'. "
+    "skip_next ← 'next', 'next track', 'next song', 'skip', 'skip ahead', 'skip this'. "
+    "restart_track ← 'restart', 'restart the song', 'replay', 'from the top', 'start over'. "
+    "pause ← 'pause', 'pause the music', 'hold the music'. "
+    "resume ← 'resume', 'unpause', 'continue the music'. "
+    "NEVER for a named TV/video device: 'pause/resume/stop the Shield', 'the TV', "
+    "'the Apple TV' → control_tv, not control_music. "
+    "stop ← 'stop', 'stop the music', 'shut the music off'. "
+    "what_playing ← 'what's playing', 'what song is this', 'who is this'. "
+    "transfer ← 'move it to X', 'send it to X'. "
+    "room is OPTIONAL — default is the speaker that heard the request; pass "
+    "room ONLY when the user explicitly names a different one."
+)
+
+
+# Appended to the system prompt on a music-intent turn with no start word.
+# Withholding the start tools alone left the model guessing what the request
+# meant: replayed against the live brain, "Turn on the Christmas tree music"
+# reached control_device 3/5 and fell back to web_search 2/5. With the rule
+# stated it was 8/8, "turn off the Christmas tree music" 5/5, and plain
+# "turn off the music" still stopped playback 5/5 (an earlier wording without
+# the plain-'the music' sentence sent that one to control_device 3/3).
+MUSIC_START_RULE_NOTE = (
+    "\n\nMUSIC RULE: music is started ONLY when the user says 'play' or "
+    "'shuffle'. This request has neither word, so it is NOT asking to start "
+    "music, and no tool here can start it. When it asks to turn ON something, "
+    "or names a specific thing ('the Christmas tree music', 'the music box'), "
+    "that thing is a device — call control_device with the name exactly as "
+    "the user said it, even when the name contains the word 'music'. Plain "
+    "'the music' with no other name ('turn off the music', 'stop the music', "
+    "'turn the music down') means the music already playing — control_music. "
+    "Never use web_search for this request."
+)
+
+# Returned to the model when it calls a music start action that this turn's
+# tools did not offer (the brain does not strictly enforce the offered enum).
+MUSIC_START_NOT_OFFERED = (
+    "Nothing was played: music starts only when the user says 'play' or "
+    "'shuffle', and this request had neither. If the user named a device, "
+    "use control_device; otherwise tell them to say 'play' or 'shuffle'."
+)
+
+
+def is_music_start_call(tool_name: str, arguments: dict[str, Any] | None) -> bool:
+    """Is this tool call one that starts music playback?"""
+    if tool_name == "search_music":
+        return True
+    return (
+        tool_name == "control_music"
+        and str((arguments or {}).get("action", "")).lower() in _MUSIC_START_ACTIONS
+    )
+
+
+def music_start_requested(*texts: str | None) -> bool:
+    """True when any of the texts contains a music start word as a whole word."""
+    for text in texts:
+        if not text:
+            continue
+        words = f" {text.lower()} ".translate(_CLAUSE_PUNCT).split()
+        if any(word.strip("'") in _MUSIC_START_WORDS for word in words):
+            return True
+    return False
+
+
+def _transport_only_music_tool(tool: dict[str, Any]) -> dict[str, Any]:
+    """control_music without any way to start playback. Never mutates `tool`."""
+    function = tool.get("function", {})
+    parameters = function.get("parameters", {})
+    properties = {
+        name: spec for name, spec in parameters.get("properties", {}).items()
+        if name not in _MUSIC_START_PARAMS
+    }
+    action = properties.get("action")
+    if isinstance(action, dict) and isinstance(action.get("enum"), list):
+        properties["action"] = {
+            **action,
+            "enum": [a for a in action["enum"] if a not in _MUSIC_START_ACTIONS],
+        }
+    # Carry the configured room list over from the full description.
+    full = function.get("description", "")
+    start = full.find("Rooms: ")
+    end = full.find(". ", start) if start != -1 else -1
+    rooms = f"{full[start:end]}. " if end != -1 else ""
+    return {
+        **tool,
+        "function": {
+            **function,
+            "description": _TRANSPORT_ONLY_DESCRIPTION.format(rooms=rooms),
+            "parameters": {**parameters, "properties": properties},
+        },
+    }
+
+
+def _shape_music_tools(
+    tools: list[dict[str, Any]],
+    user_text: str | None,
+    context_text: str | None,
+) -> list[dict[str, Any]]:
+    """Withhold the ability to START music unless a start word was said."""
+    if user_text is None or music_start_requested(user_text, context_text):
+        return tools
+    shaped: list[dict[str, Any]] = []
+    changed = False
+    for tool in tools:
+        name = tool.get("function", {}).get("name")
+        if name == "search_music":
+            changed = True
+            continue
+        if name == "control_music":
+            changed = True
+            tool = _transport_only_music_tool(tool)
+        shaped.append(tool)
+    if changed:
+        _LOGGER.info(
+            "PureLLM intent-router: no play/shuffle → music is transport-only "
+            "(search_music withheld, control_music cannot start playback)"
+        )
+    return shaped
+
+
 # Fallback bundle used when NO intent matches.
 #
 # Previously a no-match sent the ENTIRE catalog (~3500 tokens, 24 tools). That
@@ -491,13 +646,31 @@ def filter_tools_by_intent(
     all_tools: list[dict[str, Any]],
     intents: set[str],
     user_text: str | None = None,
+    context_text: str | None = None,
 ) -> list[dict[str, Any]]:
     """Filter tool definitions to only those matching classified intents.
 
     On no-match, falls back to a small core bundle rather than the full
     catalog. Pass user_text to have unmatched utterances logged so the
     keyword patterns can be grown from real usage.
+
+    Whatever the intent, music can only be STARTED when user_text says play
+    or shuffle (see _MUSIC_START_WORDS). context_text is the request a
+    follow-up reply answers ("Play jazz" → "Which room?" → "Kitchen"), so the
+    reply keeps the tools its own request earned.
     """
+    return _shape_music_tools(
+        _filter_tools_by_intent(all_tools, intents, user_text),
+        user_text, context_text,
+    )
+
+
+def _filter_tools_by_intent(
+    all_tools: list[dict[str, Any]],
+    intents: set[str],
+    user_text: str | None = None,
+) -> list[dict[str, Any]]:
+    """Intent filtering proper — see filter_tools_by_intent."""
     # Complete commands never see the garble escape hatch (see _COMMAND_OPENERS).
     # Filtering the source list here covers every return path below.
     if not _garble_tool_offered(user_text):

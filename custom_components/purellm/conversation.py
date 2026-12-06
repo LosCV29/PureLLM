@@ -716,7 +716,14 @@ from .const import (
 from .utils.parsing import parse_entity_config, parse_list_config
 
 from .tools.definitions import build_tools, ToolConfig
-from .tools.intent_router import classify_intent, filter_tools_by_intent
+from .tools.intent_router import (
+    MUSIC_START_NOT_OFFERED,
+    MUSIC_START_RULE_NOTE,
+    classify_intent,
+    filter_tools_by_intent,
+    is_music_start_call,
+    music_start_requested,
+)
 
 # Tool handlers
 from .tools import weather as weather_tool
@@ -1001,6 +1008,12 @@ class PureLLMConversationEntity(ConversationEntity):
         # to True so any path that never calls classify_intent (service calls,
         # ask_and_act) keeps pre-v7.65.0 behaviour and stays fail-open.
         self._intent_matched = True
+
+        # True when the current utterance may START music (it said play or
+        # shuffle — see intent_router._MUSIC_START_WORDS). Defaults to True so
+        # paths that never run the router (service calls, ask_and_act) are
+        # unaffected.
+        self._music_start_allowed = True
 
         # Custom location
         def _parse_coord(key):
@@ -1690,6 +1703,9 @@ class PureLLMConversationEntity(ConversationEntity):
             _apply_stt_corrections(user_input.text.strip())
         )
         self._current_user_query = user_text
+        # Fail-open until the router rules on this utterance, so a path that
+        # returns before it never inherits the previous turn's verdict.
+        self._music_start_allowed = True
         self._current_user_input = user_input
 
         # Get or create conversation_id for tracking
@@ -1818,7 +1834,24 @@ class PureLLMConversationEntity(ConversationEntity):
                     "%s from pending exchange",
                     sorted(inherited_intents),
                 )
-        tools = filter_tools_by_intent(all_tools, intents or inherited_intents, user_text)
+        # A follow-up reply answers an earlier request ("Play jazz" → "Which
+        # room?" → "Kitchen"); the router's play/shuffle rule is judged
+        # against that request too, or the reply could no longer start the
+        # music the user already asked for. Garbled retries carry nothing.
+        followup_request = (
+            self._pending_followup.get("user_query")
+            if (
+                is_followup_response
+                and self._pending_followup
+                and not self._pending_followup.get("garbled")
+            )
+            else None
+        )
+        tools = filter_tools_by_intent(
+            all_tools, intents or inherited_intents, user_text,
+            context_text=followup_request,
+        )
+        self._music_start_allowed = music_start_requested(user_text, followup_request)
         # Gates the routine-domain guard in _execute_control_device: on a
         # no-match turn, automations/scripts/scenes/buttons are off-limits.
         # Inherited intents deliberately do NOT open that gate — they come
@@ -1831,6 +1864,12 @@ class PureLLMConversationEntity(ConversationEntity):
             room=self._current_satellite_room,
             conversational=not (intents or inherited_intents),
         )
+
+        # A music-intent turn without play/shuffle gets the rule spelled out,
+        # so the model knows why its music tool cannot start anything. Per
+        # turn, so it stays out of the cached prompt.
+        if not self._music_start_allowed and "music" in (intents or inherited_intents):
+            system_prompt += MUSIC_START_RULE_NOTE
 
         # Append extra_system_prompt if provided (from start_conversation).
         # Not part of the cache key since it's per-conversation, not per-turn.
@@ -2984,6 +3023,16 @@ class PureLLMConversationEntity(ConversationEntity):
                 return await sofabaton_tool.control_sofabaton(
                     self.hass, arguments, self.sofabaton_activities
                 )
+
+            # A start action this turn's tools never offered (no play/shuffle
+            # was said). Same treatment as an unknown tool: an explicit error
+            # the model relays, rather than running something not on offer.
+            if not self._music_start_allowed and is_music_start_call(tool_name, arguments):
+                _LOGGER.info(
+                    "Music start not offered this turn (no play/shuffle): %s(%s) refused",
+                    tool_name, arguments,
+                )
+                return {"error": MUSIC_START_NOT_OFFERED}
 
             if tool_name == "control_music":
                 return await self._execute_control_music(arguments)
