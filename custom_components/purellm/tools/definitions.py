@@ -93,7 +93,7 @@ def build_tools(config: "ToolConfig", hass: "HomeAssistant | None" = None) -> li
                 "forecast_type": {
                     "type": "string",
                     "enum": ["current", "today", "hourly", "tomorrow", "weekly", "sun_times", "alerts"],
-                    "description": "today=rain/highs today, hourly=next 12h by hour",
+                    "description": "current=what's the weather, today=will it rain today, hourly=next 12h by hour",
                 },
                 "day": {"type": "string", "description": "Weekday name, e.g. 'saturday'"},
             }

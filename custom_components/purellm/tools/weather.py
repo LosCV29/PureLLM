@@ -122,6 +122,36 @@ def _normalize_forecast_type(raw: Any) -> str:
     return "current"
 
 
+# The `today` answer IS the rain answer: its response_text leads with the
+# fused will_it_rain sentence. It is only the right reply when the user
+# actually asked about rain. 2026-12-05: the brain picked `today` for a plain
+# "What's the weather?" three times running (and `current` two minutes later
+# for the identical words), so the speaker said "Possibly — 98% chance today…"
+# instead of the configured "It's currently…" answer. Which sentence plays
+# must not hang on that pick, so it is settled here from the user's own words
+# — the same check the hallucinated-location guard below already does.
+_RAIN_QUERY_WORDS = (
+    "rain", "umbrella", "shower", "storm", "thunder", "drizzl", "sprinkl",
+    "pour", "precip", "wet",
+    "lluvia", "llover", "llueve", "lloviendo", "paraguas", "tormenta",
+)
+
+
+def _resolve_forecast_type(raw: Any, user_query: str) -> str:
+    """Canonical forecast_type, with `today` kept only for rain questions."""
+    forecast_type = _normalize_forecast_type(raw)
+    if forecast_type != "today" or not user_query:
+        return forecast_type
+    query = user_query.lower()
+    if any(word in query for word in _RAIN_QUERY_WORDS):
+        return forecast_type
+    _LOGGER.info(
+        "forecast_type 'today' → 'current': %r does not ask about rain",
+        user_query,
+    )
+    return "current"
+
+
 def _local_dt(timestamp: int, tz_offset: int) -> datetime:
     """Convert a UNIX timestamp to the *forecast location's* local time.
 
@@ -610,7 +640,9 @@ async def _get_weather_forecast(
     user_query: str = "",
 ) -> dict[str, Any]:
     """Get weather forecast from OpenWeatherMap."""
-    forecast_type = _normalize_forecast_type(arguments.get("forecast_type"))
+    forecast_type = _resolve_forecast_type(
+        arguments.get("forecast_type"), user_query
+    )
     requested_day = (arguments.get("day") or "").strip()
     location_query = str_arg(arguments, "location", "").strip()
 
