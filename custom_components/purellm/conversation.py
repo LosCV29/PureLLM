@@ -745,7 +745,7 @@ from .tools import lists as lists_tool
 from .tools import sofabaton as sofabaton_tool
 from .tools import search as search_tool
 from .tools import plants as plants_tool
-from .utils.history import fold_history_into_user
+from .utils.history import carry_list_name, fold_history_into_user
 from .utils.sentence_stream import SpokenSentenceStreamer
 
 if TYPE_CHECKING:
@@ -961,6 +961,13 @@ class PureLLMConversationEntity(ConversationEntity):
         # Stores ONLY the follow-up question (no data/tool results) so the LLM
         # knows what it just asked without poisoning future status lookups.
         self._pending_followup: dict[str, Any] | None = None
+
+        # List chaining ("Add X to the costco list" -> "Anything else?" -> "Also Y").
+        # _turn_list: the list this turn's manage_list add landed on (friendly name).
+        # _followup_list: the list the previous turn added to, carried into this
+        # follow-up turn for an add that names no list (see _execute_manage_list).
+        self._turn_list: str | None = None
+        self._followup_list: str | None = None
 
         # Initialize config
         self._update_from_config({**config_entry.data, **config_entry.options})
@@ -1707,6 +1714,9 @@ class PureLLMConversationEntity(ConversationEntity):
         # returns before it never inherits the previous turn's verdict.
         self._music_start_allowed = True
         self._current_user_input = user_input
+        # Per-turn list context: nothing carried, nothing added yet.
+        self._turn_list = None
+        self._followup_list = None
 
         # Get or create conversation_id for tracking
         conversation_id = user_input.conversation_id or str(uuid.uuid4())
@@ -1745,6 +1755,10 @@ class PureLLMConversationEntity(ConversationEntity):
             # the user is still responding to our follow-up question.  Without
             # this flag the broader dismissal check won't activate.
             is_followup_response = True
+            # The list the previous turn added to, for a follow-up add that
+            # names none. A garbled retry carries no context (see above).
+            if not self._pending_followup.get("garbled"):
+                self._followup_list = self._pending_followup.get("list")
             _LOGGER.info(
                 "Using cached followup context (question='%s')",
                 self._pending_followup["assistant_question"][:60],
@@ -1958,6 +1972,9 @@ class PureLLMConversationEntity(ConversationEntity):
                 # A "say that again" turn carries no reusable context — see the
                 # skip in the followup-injection block below.
                 "garbled": final_response == _GARBLED_SPEECH_REPLY,
+                # The list this turn added to (None when it added nothing), so
+                # "Also peanut butter." lands on the same list.
+                "list": self._turn_list,
             }
             _LOGGER.debug(
                 "Cached followup context: user='%s' question='%s'",
@@ -2838,6 +2855,36 @@ class PureLLMConversationEntity(ConversationEntity):
             allow_routine_domains=self._intent_matched,
         )
 
+    async def _execute_manage_list(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Execute manage_list with the list carried over from the previous turn.
+
+        In a chain ("Add bananas to the costco list." -> "Anything else?" ->
+        "Also peanut butter.") the model sometimes sends the follow-up add with
+        no list_name; manage_list then defaults to the Shopping list while the
+        reply still names the other one. The previous turn's list is known, so
+        an add that names no list gets it filled in here (same idea as the
+        music room context below). An utterance that mentions a list is left
+        alone.
+        """
+        carried = carry_list_name(arguments, self._followup_list, self._current_user_query)
+        if carried:
+            _LOGGER.info(
+                "List context: follow-up add names no list, using '%s' from the previous turn",
+                carried,
+            )
+            arguments["list_name"] = carried
+
+        result = await lists_tool.manage_list(arguments, self.hass)
+
+        if (
+            isinstance(result, dict)
+            and result.get("success")
+            and str(arguments.get("action") or "").strip().lower() == "add"
+            and result.get("list")
+        ):
+            self._turn_list = result["list"]
+        return result
+
     async def _execute_control_music(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """Execute control_music with satellite room context.
 
@@ -2989,7 +3036,7 @@ class PureLLMConversationEntity(ConversationEntity):
                     device_id=self._current_user_input.device_id if self._current_user_input else None,
                     room_player_mapping=self.room_player_mapping
                 ),
-                "manage_list": lambda: lists_tool.manage_list(arguments, self.hass),
+                "manage_list": lambda: self._execute_manage_list(arguments),
                 "send_partner_message": lambda: partner_message_tool.send_partner_message(
                     arguments, self.hass, partner_map=PARTNER_MESSAGE_CONTACTS,
                 ),
