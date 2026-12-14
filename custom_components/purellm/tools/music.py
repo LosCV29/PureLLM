@@ -39,7 +39,7 @@ _SNAPSERVER_CLIENT = "SHIELD Android TV"
 # Settle time after a cold-started snapclient shows connected, before play.
 _SNAPCLIENT_SETTLE_S = 1.5
 # Where play-failure alerts go when playback can't be started at all.
-_PLAY_FAILURE_NOTIFY = "mobile_app_pixel_9"
+_PLAY_FAILURE_NOTIFY = "mobile_app_carlos"
 # ADB side-channel to the Shield (androidtv integration; output lands in the
 # entity's adb_response attribute). The ONLY signal that was right on
 # 2026-08-20: a real stream start makes Snapdroid close its audio player and

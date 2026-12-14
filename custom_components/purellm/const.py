@@ -185,9 +185,9 @@ PARTNER_MESSAGE_CONTACTS: Final = {
     "elise": "notify.mobile_app_elise_munoz",
     "wife": "notify.mobile_app_elise_munoz",
     "my wife": "notify.mobile_app_elise_munoz",
-    "carlos": "notify.mobile_app_pixel_9",
-    "husband": "notify.mobile_app_pixel_9",
-    "my husband": "notify.mobile_app_pixel_9",
+    "carlos": "notify.mobile_app_carlos",
+    "husband": "notify.mobile_app_carlos",
+    "my husband": "notify.mobile_app_carlos",
 }
 
 CONVERSATION_MODE_PROMPT: Final = """You are a relaxed, witty companion having a spoken conversation. Nothing in this turn matched a smart-home intent, so it is PROBABLY chat rather than a command.
