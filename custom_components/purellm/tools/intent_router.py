@@ -267,6 +267,21 @@ _INTENT_PATTERNS: dict[str, list[str]] = {
         "white noise", "sound machine", "noise machine",
         "ruido blanco", "máquina de ruido", "maquina de ruido",
         " tv", "television", "apple tv", "roku", "fire stick",
+        # Living-room AVR (media_player.pioneer_zone_1, alias "Receiver").
+        # Without the noun, "raise the receiver volume" / "set the receiver to
+        # 50% volume" NO-MATCHed: the core bundle carries control_music, and
+        # the model coin-flipped between control_device(receiver) and
+        # control_music(set_volume), which changes the MA player in the room
+        # that heard the request, not the receiver (2026-12-14). Only
+        # "mute the receiver" worked, via "mute the". "wide receiver"
+        # (football) also matches; it already pulls sports, and intents
+        # are unioned, so that turn only gains the device tools.
+        "receiver", "pioneer",
+        # Volume with no device named: "lower the volume", "raise the volume",
+        # "turn up the volume" (that one only hit thermostat's "turn up the")
+        # all NO-MATCHed or mis-routed. "the volume" covers every verb;
+        # " volume to " covers "set volume to 30" / "receiver volume to 40".
+        "the volume", " volume to ",
         "pause the", "resume the", "mute the", "unmute the",
         "volume up", "volume down",
         "set volume", "set the volume", "speaker volume", "voice volume",
